@@ -17,6 +17,7 @@
   "include": [
     "gi-types/index.d.ts",
     "types/ambient.d.ts",
+    "types/soup.d.ts",
     "src"
   ]
 }

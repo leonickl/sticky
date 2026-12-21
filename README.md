@@ -13,6 +13,18 @@ written in GJS and uses GTK4.
 
 </div>
 
+## Web & mobile (Supabase sync)
+
+This repo now includes a Supabase backend schema and a responsive web app so you can
+view and edit your notes online and on your phone.
+
+- **Backend schema:** [`supabase/`](./supabase/) (SQL migration + setup)
+- **Web app:** [`web/`](./web/) (Vite + Supabase, mobile-friendly)
+- **Desktop sync:** configure `~/.config/com.vixalien.sticky/supabase.json` and use
+  **Sync Now** in the app menu to sync notes between the desktop app and Supabase.
+
+See [`supabase/README.md`](./supabase/README.md) for setup instructions.
+
 ## Installation
 
 ### From Flathub
@@ -38,6 +50,13 @@ git clone https://github.com/vixalien/sticky.git --recurse-submodules
 ```
 
 Open the project in GNOME Builder and click "Run Project".
+
+Or build and run it from the terminal.
+
+```sh
+flatpak-builder --user --install --force-clean build-dir build-aux/flatpak/com.vixalien.sticky.json
+flatpak run com.vixalien.sticky
+```
 
 > Note: Other non-Flatpak environments are no longer supported. This is because
 Sticky Notes uses an upcoming version of libadwaita.

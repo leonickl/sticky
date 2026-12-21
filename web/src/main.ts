@@ -1,0 +1,622 @@
+import "./styles.css";
+import { supabase, supabaseConfigured } from "./supabase";
+import {
+  STYLES,
+  STYLE_NAMES,
+  formatDate,
+  noteTitle,
+  styleClass,
+  type Note,
+  type NoteStyle,
+} from "./types";
+
+type View = "loading" | "config" | "auth" | "app";
+
+interface State {
+  view: View;
+  userEmail: string | null;
+  notes: Note[];
+  selectedId: string | null;
+  filter: string;
+  authMode: "signin" | "signup";
+  authError: string | null;
+  authMessage: string | null;
+  busy: boolean;
+  status: string | null;
+}
+
+const state: State = {
+  view: "loading",
+  userEmail: null,
+  notes: [],
+  selectedId: null,
+  filter: "",
+  authMode: "signin",
+  authError: null,
+  authMessage: null,
+  busy: false,
+  status: null,
+};
+
+const app = document.getElementById("app")!;
+
+function setState(patch: Partial<State>) {
+  Object.assign(state, patch);
+  render();
+}
+
+function setStatus(msg: string | null) {
+  state.status = msg;
+  render();
+  if (msg) {
+    window.setTimeout(() => {
+      if (state.status === msg) {
+        state.status = null;
+        render();
+      }
+    }, 2200);
+  }
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function uid(): string {
+  return crypto.randomUUID();
+}
+
+function sortedNotes(): Note[] {
+  const q = state.filter.trim().toLowerCase();
+  return [...state.notes]
+    .filter((n) => !q || n.content.toLowerCase().includes(q))
+    .sort((a, b) => +new Date(b.modified_at) - +new Date(a.modified_at));
+}
+
+function selectedNote(): Note | null {
+  return state.notes.find((n) => n.id === state.selectedId) ?? null;
+}
+
+let notesChannel: ReturnType<typeof supabase.channel> | null = null;
+let pendingSaveId: string | null = null;
+
+function unsubscribeNotes() {
+  if (notesChannel) {
+    void supabase.removeChannel(notesChannel);
+    notesChannel = null;
+  }
+}
+
+async function subscribeNotes() {
+  unsubscribeNotes();
+  const { data } = await supabase.auth.getSession();
+  const userId = data.session?.user?.id;
+  if (!userId) return;
+
+  notesChannel = supabase
+    .channel("notes-live")
+    .on(
+      "postgres_changes",
+      { event: "*", schema: "public", table: "notes", filter: `user_id=eq.${userId}` },
+      (payload) => {
+        const event = payload.eventType;
+        if (event === "INSERT") {
+          const note = payload.new as Note;
+          if (!state.notes.some((n) => n.id === note.id)) {
+            state.notes.unshift(note);
+            render();
+          }
+        } else if (event === "UPDATE") {
+          const note = payload.new as Note;
+          const idx = state.notes.findIndex((n) => n.id === note.id);
+          if (idx === -1) {
+            state.notes.unshift(note);
+            render();
+            return;
+          }
+          // Don't clobber the note the user is actively editing.
+          if (pendingSaveId === note.id || (state.selectedId === note.id && document.activeElement?.id === "editor")) {
+            // Update metadata but keep local content if local is newer.
+            const local = state.notes[idx];
+            const localTime = Date.parse(local.modified_at);
+            const remoteTime = Date.parse(note.modified_at);
+            if (!Number.isNaN(remoteTime) && remoteTime > localTime + 1500) {
+              state.notes[idx] = note;
+              render();
+            }
+            return;
+          }
+          state.notes[idx] = note;
+          // keep list sorted on next render
+          render();
+        } else if (event === "DELETE") {
+          const old = payload.old as { id?: string };
+          if (!old?.id) return;
+          state.notes = state.notes.filter((n) => n.id !== old.id);
+          if (state.selectedId === old.id) state.selectedId = null;
+          render();
+        }
+      },
+    )
+    .subscribe((status) => {
+      if (status === "SUBSCRIBED") {
+        console.log("Realtime notes subscription active");
+      }
+    });
+}
+
+async function bootstrap() {
+  if (!supabaseConfigured) {
+    setState({ view: "config" });
+    return;
+  }
+
+  const { data } = await supabase.auth.getSession();
+  const session = data.session;
+  if (session?.user) {
+    state.userEmail = session.user.email ?? null;
+    state.view = "app";
+    render();
+    await loadNotes();
+    subscribeNotes();
+  } else {
+    setState({ view: "auth" });
+  }
+
+  supabase.auth.onAuthStateChange(async (_event, session) => {
+    const user = session?.user ?? null;
+    state.userEmail = user?.email ?? null;
+    if (user) {
+      state.view = "app";
+      render();
+      await loadNotes();
+      subscribeNotes();
+    } else {
+      unsubscribeNotes();
+      state.notes = [];
+      state.selectedId = null;
+      setState({ view: "auth" });
+    }
+  });
+}
+
+async function loadNotes() {
+  state.busy = true;
+  render();
+  const { data, error } = await supabase
+    .from("notes")
+    .select("*")
+    .order("modified_at", { ascending: false });
+  state.busy = false;
+  if (error) {
+    setStatus(`Error: ${error.message}`);
+    render();
+    return;
+  }
+  state.notes = (data as Note[]) || [];
+  // keep selection if it still exists
+  if (state.selectedId && !state.notes.some((n) => n.id === state.selectedId)) {
+    state.selectedId = null;
+  }
+  render();
+}
+
+async function signIn(email: string, password: string) {
+  setState({ busy: true, authError: null, authMessage: null });
+  const { error } = await supabase.auth.signInWithPassword({ email, password });
+  if (error) {
+    setState({ busy: false, authError: error.message });
+  } else {
+    setState({ busy: false });
+  }
+}
+
+async function signUp(email: string, password: string) {
+  setState({ busy: true, authError: null, authMessage: null });
+  const { data, error } = await supabase.auth.signUp({ email, password });
+  if (error) {
+    setState({ busy: false, authError: error.message });
+    return;
+  }
+  if (data.session) {
+    setState({ busy: false });
+  } else {
+    setState({
+      busy: false,
+      authMessage:
+        "Account created. Check your email to confirm, then sign in.",
+      authMode: "signin",
+    });
+  }
+}
+
+async function signOut() {
+  await supabase.auth.signOut();
+}
+
+async function createNote() {
+  const now = new Date().toISOString();
+  const note: Partial<Note> = {
+    id: uid(),
+    content: "",
+    style: 1,
+    tags: [],
+    modified_at: now,
+    width: 300,
+    height: 500,
+    is_open: false,
+    version: 1,
+  };
+  const { data, error } = await supabase
+    .from("notes")
+    .insert(note)
+    .select()
+    .single();
+  if (error) {
+    setStatus(`Could not create note: ${error.message}`);
+    return;
+  }
+  state.notes.unshift(data as Note);
+  state.selectedId = (data as Note).id;
+  render();
+  // focus editor
+  const ta = document.querySelector<HTMLTextAreaElement>("#editor");
+  ta?.focus();
+}
+
+async function updateNote(id: string, patch: Partial<Note>) {
+  const idx = state.notes.findIndex((n) => n.id === id);
+  if (idx === -1) return;
+  const updated: Note = {
+    ...state.notes[idx],
+    ...patch,
+    modified_at: new Date().toISOString(),
+  };
+  state.notes[idx] = updated;
+  // optimistic render
+  render();
+
+  const { error } = await supabase
+    .from("notes")
+    .update({
+      content: updated.content,
+      style: updated.style,
+      tags: updated.tags,
+      modified_at: updated.modified_at,
+      is_open: updated.is_open,
+      width: updated.width,
+      height: updated.height,
+      version: updated.version,
+    })
+    .eq("id", id);
+
+  if (error) {
+    setStatus(`Save failed: ${error.message}`);
+  }
+}
+
+async function deleteNote(id: string) {
+  const note = state.notes.find((n) => n.id === id);
+  const label = note ? noteTitle(note.content) : "this note";
+  if (!confirm(`Delete "${label}"? This cannot be undone.`)) return;
+  const prev = state.notes;
+  state.notes = state.notes.filter((n) => n.id !== id);
+  if (state.selectedId === id) state.selectedId = null;
+  render();
+  const { error } = await supabase.from("notes").delete().eq("id", id);
+  if (error) {
+    state.notes = prev;
+    render();
+    setStatus(`Delete failed: ${error.message}`);
+  }
+}
+
+function render() {
+  if (state.view === "loading") {
+    app.innerHTML = shell(`<div class="center muted">Loading…</div>`);
+    return;
+  }
+  if (state.view === "config") {
+    app.innerHTML = shell(`
+      <div class="auth-wrap">
+        <div class="panel auth-card">
+          <div class="brand-mark">📝</div>
+          <h1>Sticky Notes</h1>
+          <p class="muted">Connect this web app to your Supabase project to view your notes online and on mobile.</p>
+          <div class="config-block">
+            <p><strong>1.</strong> Copy <code>web/.env.example</code> to <code>web/.env</code></p>
+            <p><strong>2.</strong> Set your Supabase URL and anon key</p>
+            <p><strong>3.</strong> Run the SQL migration in <code>supabase/migrations/</code></p>
+          </div>
+          <p class="muted small">See <code>supabase/README.md</code> for full setup instructions.</p>
+        </div>
+      </div>
+    `);
+    return;
+  }
+  if (state.view === "auth") {
+    app.innerHTML = shell(authView());
+    wireAuth();
+    return;
+  }
+  app.innerHTML = shell(appView());
+  wireApp();
+}
+
+function shell(inner: string): string {
+  return `
+    <div class="page">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-icon">📝</span>
+          <span class="brand-name">Sticky Notes</span>
+        </div>
+        <div class="topbar-right">
+          ${state.userEmail ? `<span class="user-email">${escapeHtml(state.userEmail)}</span>
+          <button class="btn btn-ghost btn-small" id="signout-btn" type="button">Sign out</button>` : `<span class="muted small">Online</span>`}
+        </div>
+      </header>
+      ${state.status ? `<div class="status-toast">${escapeHtml(state.status)}</div>` : ""}
+      <main class="main">${inner}</main>
+      <footer class="footer">
+        <span>Sticky Notes web — synced with Supabase</span>
+        <span class="muted">Works on desktop & mobile</span>
+      </footer>
+    </div>
+  `;
+}
+
+function authView(): string {
+  const isSignin = state.authMode === "signin";
+  return `
+    <div class="auth-wrap">
+      <div class="panel auth-card">
+        <div class="brand-mark">📝</div>
+        <h1>${isSignin ? "Welcome back" : "Create an account"}</h1>
+        <p class="muted">${isSignin ? "Sign in to see your sticky notes on any device." : "Sign up to sync your sticky notes across desktop, web, and mobile."}</p>
+        ${state.authError ? `<div class="alert alert-error">${escapeHtml(state.authError)}</div>` : ""}
+        ${state.authMessage ? `<div class="alert alert-ok">${escapeHtml(state.authMessage)}</div>` : ""}
+        <form id="auth-form" class="form">
+          <label class="field">
+            <span>Email</span>
+            <input class="input" type="email" name="email" required autocomplete="email" placeholder="you@example.com" />
+          </label>
+          <label class="field">
+            <span>Password</span>
+            <input class="input" type="password" name="password" required autocomplete="${isSignin ? "current-password" : "new-password"}" placeholder="••••••••" minlength="6" />
+          </label>
+          <button class="btn btn-primary btn-full" type="submit" ${state.busy ? "disabled" : ""}>
+            ${state.busy ? "Please wait…" : isSignin ? "Sign in" : "Sign up"}
+          </button>
+        </form>
+        <p class="auth-switch muted small">
+          ${isSignin ? "No account?" : "Already have an account?"}
+          <button class="link-btn" id="toggle-auth" type="button">${isSignin ? "Sign up" : "Sign in"}</button>
+        </p>
+      </div>
+    </div>
+  `;
+}
+
+function wireAuth() {
+  document.getElementById("toggle-auth")?.addEventListener("click", () => {
+    setState({
+      authMode: state.authMode === "signin" ? "signup" : "signin",
+      authError: null,
+      authMessage: null,
+    });
+  });
+  const form = document.getElementById("auth-form") as HTMLFormElement | null;
+  form?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const email = String(fd.get("email") || "").trim();
+    const password = String(fd.get("password") || "");
+    if (state.authMode === "signin") await signIn(email, password);
+    else await signUp(email, password);
+  });
+}
+
+function appView(): string {
+  const notes = sortedNotes();
+  const sel = selectedNote();
+
+  const list = notes.length
+    ? `<div class="notes-grid">
+        ${notes
+          .map((n) => {
+            const active = n.id === state.selectedId ? "active" : "";
+            const preview = escapeHtml(n.content.trim().slice(0, 140) || "Empty note");
+            return `
+              <button class="note-card style-${styleClass(n.style)} ${active}" data-select="${n.id}" type="button">
+                <div class="note-card-top">
+                  <span class="note-card-title">${escapeHtml(noteTitle(n.content))}</span>
+                  <span class="note-card-date">${escapeHtml(formatDate(n.modified_at))}</span>
+                </div>
+                <p class="note-card-preview">${preview}</p>
+              </button>`;
+          })
+          .join("")}
+      </div>`
+    : `<div class="empty">
+        <div class="empty-icon">🗒️</div>
+        <h3>${state.filter ? "No matching notes" : "No notes yet"}</h3>
+        <p class="muted">${state.filter ? "Try a different search." : "Create your first sticky note and it will sync across your devices."}</p>
+        ${!state.filter ? `<button class="btn btn-primary" id="empty-create" type="button">New note</button>` : ""}
+      </div>`;
+
+  const editor = sel
+    ? `
+      <div class="editor panel style-${styleClass(sel.style)}">
+        <div class="editor-header">
+          <div class="editor-title-wrap">
+            <div class="editor-label">Editing</div>
+            <div class="editor-title">${escapeHtml(noteTitle(sel.content))}</div>
+          </div>
+          <div class="editor-actions">
+            <button class="btn btn-ghost btn-small" id="close-editor" type="button">Close</button>
+            <button class="btn btn-danger btn-small" id="delete-note" type="button">Delete</button>
+          </div>
+        </div>
+        <div class="style-picker" aria-label="Note style">
+          ${STYLES.map((s) => {
+            const name = STYLE_NAMES[s];
+            const cls = styleClass(s);
+            const on = sel.style === s ? "selected" : "";
+            return `<button class="style-dot style-dot-${cls} ${on}" data-style="${s}" type="button" title="${name}" aria-label="${name}" aria-pressed="${sel.style === s}"></button>`;
+          }).join("")}
+          <span class="style-name muted small">${STYLE_NAMES[sel.style]}</span>
+        </div>
+        <textarea class="editor-input" id="editor" placeholder="Write your note…" spellcheck="false">${escapeHtml(sel.content)}</textarea>
+        <div class="editor-meta muted small">
+          <span>Last modified ${escapeHtml(formatDate(sel.modified_at))}</span>
+          <span class="sync-hint">Saved to Supabase</span>
+        </div>
+      </div>
+    `
+    : `
+      <div class="editor panel editor-placeholder">
+        <div class="placeholder-inner">
+          <div class="placeholder-icon">✍️</div>
+          <h3>Pick a note to edit</h3>
+          <p class="muted">Select a note from the list, or create a new one. Your changes sync to Supabase so you can see them on your desktop app and phone.</p>
+          <button class="btn btn-primary" id="placeholder-create" type="button">New note</button>
+        </div>
+      </div>
+    `;
+
+  return `
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <h2 class="section-title">Your notes</h2>
+        <span class="count-pill">${notes.length}</span>
+      </div>
+      <div class="toolbar-right">
+        <input class="input search-input" id="search" type="search" placeholder="Search notes…" value="${escapeHtml(state.filter)}" />
+        <button class="btn btn-primary" id="new-note" type="button">+ New note</button>
+      </div>
+    </div>
+    <div class="workspace ${sel ? "has-editor" : ""}">
+      <section class="notes-pane">
+        <div class="pane-head">
+          <span class="muted small">${state.busy ? "Syncing…" : "All notes"}</span>
+          <button class="btn btn-ghost btn-small" id="refresh-btn" type="button">Refresh</button>
+        </div>
+        ${list}
+      </section>
+      <section class="editor-pane">
+        ${editor}
+      </section>
+    </div>
+  `;
+}
+
+let saveTimer: number | null = null;
+
+function wireApp() {
+  document.getElementById("signout-btn")?.addEventListener("click", () => void signOut());
+  document.getElementById("new-note")?.addEventListener("click", () => void createNote());
+  document.getElementById("empty-create")?.addEventListener("click", () => void createNote());
+  document.getElementById("placeholder-create")?.addEventListener("click", () => void createNote());
+  document.getElementById("refresh-btn")?.addEventListener("click", () => void loadNotes());
+  document.getElementById("close-editor")?.addEventListener("click", () => {
+    state.selectedId = null;
+    render();
+  });
+
+  const search = document.getElementById("search") as HTMLInputElement | null;
+  search?.addEventListener("input", () => {
+    state.filter = search.value;
+    // re-render list but keep search focus/value
+    const selId = state.selectedId;
+    render();
+    const s = document.getElementById("search") as HTMLInputElement | null;
+    if (s) {
+      s.focus();
+      s.setSelectionRange(s.value.length, s.value.length);
+    }
+    // preserve selection
+    state.selectedId = selId;
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-select]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const id = el.getAttribute("data-select");
+      if (!id) return;
+      state.selectedId = id;
+      render();
+      if (window.innerWidth < 900) {
+        document.querySelector(".editor-pane")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
+  });
+
+  const del = document.getElementById("delete-note");
+  del?.addEventListener("click", () => {
+    if (state.selectedId) void deleteNote(state.selectedId);
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-style]").forEach((el) => {
+    el.addEventListener("click", () => {
+      if (!state.selectedId) return;
+      const style = Number(el.getAttribute("data-style")) as NoteStyle;
+      void updateNote(state.selectedId, { style });
+    });
+  });
+
+  const editor = document.getElementById("editor") as HTMLTextAreaElement | null;
+  if (editor && state.selectedId) {
+    const id = state.selectedId;
+    editor.addEventListener("input", () => {
+      const idx = state.notes.findIndex((n) => n.id === id);
+      if (idx === -1) return;
+      // update local content without re-rendering (keeps cursor)
+      state.notes[idx] = {
+        ...state.notes[idx],
+        content: editor.value,
+        modified_at: new Date().toISOString(),
+      };
+      // update title/meta in place
+      const titleEl = document.querySelector(".editor-title");
+      if (titleEl) titleEl.textContent = noteTitle(editor.value);
+      const cardTitle = document.querySelector(`[data-select="${CSS.escape(id)}"] .note-card-title`);
+      if (cardTitle) cardTitle.textContent = noteTitle(editor.value);
+      const cardPreview = document.querySelector(`[data-select="${CSS.escape(id)}"] .note-card-preview`);
+      if (cardPreview) cardPreview.textContent = editor.value.trim().slice(0, 140) || "Empty note";
+
+      if (saveTimer) window.clearTimeout(saveTimer);
+      saveTimer = window.setTimeout(() => {
+        void persistContent(id);
+      }, 500);
+    });
+  }
+}
+
+async function persistContent(id: string) {
+  const note = state.notes.find((n) => n.id === id);
+  if (!note) return;
+  pendingSaveId = id;
+  const { error } = await supabase
+    .from("notes")
+    .update({
+      content: note.content,
+      modified_at: note.modified_at,
+      version: note.version,
+    })
+    .eq("id", id);
+  if (pendingSaveId === id) pendingSaveId = null;
+  if (error) {
+    setStatus(`Save failed: ${error.message}`);
+  } else {
+    // subtle confirmation via status only on first? keep quiet to avoid noise
+  }
+}
+
+bootstrap().catch((err) => {
+  console.error(err);
+  setStatus(String(err));
+});

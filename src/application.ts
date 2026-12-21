@@ -40,6 +40,7 @@ import {
   save_notes,
 } from "./store.js";
 import { Window } from "./window.js";
+import { clearSession, getSyncConfigPath, hasSyncConfig, loadSyncConfig, recordDeletion, saveSyncConfig, signInWithConfig, signUpWithConfig, syncNotes } from "./sync.js";
 
 export class Application extends Adw.Application {
   private window: StickyNotes | null = null;
@@ -70,19 +71,19 @@ export class Application extends Adw.Application {
 
     this.init_actions();
 
+    // When notes are added (e.g. by sync), make sure they are wired up.
+    this.notes_list.connect("items-changed", (_list, position, removed, added) => {
+      if (added <= 0) return;
+      for (let i = position; i < position + added; i++) {
+        const note = this.notes_list.get_item(i) as Note | null;
+        if (note) this.register_note(note);
+      }
+    });
+
     try {
       const notes = load_notes();
 
       notes.forEach((note) => {
-        note.connect("notify::modified", (_, x) => {
-          save_note(note);
-        });
-
-        // changing open doesn't change modified
-        note.connect("notify::open", () => {
-          save_note(note);
-        });
-
         this.notes_list.append(note);
       });
 
@@ -158,6 +159,69 @@ export class Application extends Adw.Application {
     console.log("Storing Notes at: " + NewNotesDir.get_path());
   }
 
+  private _syncInFlight = false;
+  private _syncDebounceId: number | null = null;
+  private _syncTimerId: number | null = null;
+
+  schedule_sync(immediate = false) {
+    if (!hasSyncConfig()) return;
+    if (this._syncDebounceId) {
+      GLib.source_remove(this._syncDebounceId);
+      this._syncDebounceId = null;
+    }
+    const delay = immediate ? 1 : 3;
+    this._syncDebounceId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, delay, () => {
+      this._syncDebounceId = null;
+      void this.sync_now_silent();
+      return GLib.SOURCE_REMOVE;
+    }) as unknown as number;
+  }
+
+  start_live_sync() {
+    if (this._syncTimerId || !hasSyncConfig()) return;
+    // periodic pull/push to keep desktop in sync
+    this._syncTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 20, () => {
+      void this.sync_now_silent();
+      return GLib.SOURCE_CONTINUE;
+    }) as unknown as number;
+    // initial sync shortly after startup
+    this.schedule_sync(true);
+  }
+
+  async sync_now_silent() {
+    if (this._syncInFlight || !hasSyncConfig()) return;
+    this._syncInFlight = true;
+    try {
+      const result = await syncNotes(this.notes_list);
+      this.sort_notes();
+      if (result.pulled > 0 || result.pushed > 0 || result.deletedRemote > 0 || result.deletedLocal > 0 || (result as any).conflicts > 0) {
+        console.log(
+          `Live sync: pulled=${result.pulled} pushed=${result.pushed} remoteDeleted=${result.deletedRemote} localDeleted=${result.deletedLocal} conflicts=${(result as any).conflicts ?? 0}`,
+        );
+      }
+    } catch (e) {
+      console.warn("Live sync failed", e);
+    } finally {
+      this._syncInFlight = false;
+    }
+  }
+
+  register_note(note: Note) {
+    if ((note as any)._sticky_registered) return;
+    (note as any)._sticky_registered = true;
+
+    note.connect("notify::modified", () => {
+      save_note(note);
+      if (!this._syncInFlight) this.schedule_sync(false);
+    });
+
+    // changing open doesn't change modified
+    note.connect("notify::open", () => {
+      save_note(note);
+      if (!this._syncInFlight) this.schedule_sync(false);
+    });
+  }
+
   save() {
     const array: Note[] = [];
 
@@ -166,6 +230,152 @@ export class Application extends Adw.Application {
     });
 
     return save_notes(array);
+  }
+
+  show_sync_account_dialog() {
+    const existing = (() => {
+      try { return (loadSyncConfig as any)(); } catch { return null; }
+    })();
+
+    // Read raw config to prefill (including possibly missing fields)
+    let raw: any = {};
+    try {
+      const cfgPath = getSyncConfigPath();
+      const file = Gio.file_new_for_path(cfgPath);
+      const [ok, contents] = file.load_contents(null);
+      if (ok) raw = JSON.parse(new TextDecoder().decode(contents));
+    } catch (_e) {}
+
+    const dialog = new Adw.MessageDialog({
+      transient_for: this.active_window ?? undefined,
+      heading: _("Supabase Sync Account"),
+      body: _("Enter your Supabase project details and account credentials. Sign up creates a new account; Sign in connects an existing one."),
+    });
+
+    const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8, margin_top: 4, margin_bottom: 4 });
+    const urlEntry = new Gtk.Entry({ placeholder_text: "https://YOUR_PROJECT.supabase.co", text: raw.url || "" });
+    const keyEntry = new Gtk.Entry({ placeholder_text: "sb_publishable_...", text: raw.publishableKey || "" });
+    const emailEntry = new Gtk.Entry({ placeholder_text: "you@example.com", text: raw.email || "" });
+    const passEntry = new Gtk.Entry({ placeholder_text: "Password", visibility: false, input_purpose: Gtk.InputPurpose.PASSWORD as any, text: raw.password || "" });
+
+    const addRow = (label: string, entry: Gtk.Entry) => {
+      const lbl = new Gtk.Label({ label, xalign: 0, css_classes: ["dim-label"] });
+      box.append(lbl);
+      box.append(entry);
+    };
+
+    addRow(_("Project URL"), urlEntry);
+    addRow(_("Publishable key"), keyEntry);
+    addRow(_("Email"), emailEntry);
+    addRow(_("Password"), passEntry);
+
+    dialog.set_extra_child(box);
+    dialog.add_response("cancel", _("Cancel"));
+    dialog.add_response("signup", _("Sign Up"));
+    dialog.add_response("signin", _("Sign In"));
+    dialog.set_response_appearance("signin", Adw.ResponseAppearance.SUGGESTED);
+    dialog.set_default_response("signin");
+    dialog.set_close_response("cancel");
+
+    dialog.connect("response", async (_d: any, response: string) => {
+      if (response !== "signin" && response !== "signup") return;
+      const cfg = {
+        url: urlEntry.text.trim().replace(/\/$/, ""),
+        publishableKey: keyEntry.text.trim(),
+        email: emailEntry.text.trim(),
+        password: passEntry.text,
+      } as any;
+      if (!cfg.url || !cfg.publishableKey || !cfg.email || !cfg.password) {
+        this._show_simple_dialog(_("Missing fields"), _("Please fill in URL, publishable key, email, and password."));
+        return;
+      }
+
+      try {
+        clearSession();
+        saveSyncConfig(cfg);
+        if (response === "signup") {
+          const res = await Promise.resolve(signUpWithConfig(cfg));
+          this._show_simple_dialog(_("Supabase sign up"), res.message);
+        } else {
+          await Promise.resolve(signInWithConfig(cfg));
+          this._show_simple_dialog(_("Supabase sign in"), _("Signed in and sync config saved."));
+        }
+        this.start_live_sync();
+        this.schedule_sync(true);
+      } catch (e: any) {
+        this._show_simple_dialog(_("Supabase auth failed"), String(e?.message || e));
+      }
+    });
+
+    dialog.present();
+  }
+
+  _show_simple_dialog(heading: string, body: string) {
+    const dialog = new Adw.MessageDialog({
+      transient_for: this.active_window ?? undefined,
+      heading,
+      body,
+    });
+    dialog.add_response("ok", _("OK"));
+    dialog.set_default_response("ok");
+    dialog.present();
+  }
+
+  async sync_now() {
+    if (!hasSyncConfig()) {
+      const dialog = new Adw.MessageDialog({
+        transient_for: this.active_window ?? undefined,
+        heading: _("Supabase sync is not configured"),
+        body: _(
+          "Create a config file at %s with your Supabase URL, publishable key, email and password. See supabase/README.md for details.",
+        ).replace("%s", getSyncConfigPath()),
+      });
+      dialog.add_response("ok", _("OK"));
+      dialog.set_default_response("ok");
+      dialog.present();
+      return;
+    }
+
+    if (this._syncInFlight) return;
+    this._syncInFlight = true;
+    try {
+      const result = await syncNotes(this.notes_list);
+      this.sort_notes();
+      this.save();
+      this.start_live_sync();
+
+      const message = _(
+        "Sync complete: %s pulled, %s pushed, %s remote deleted, %s local deleted, %s conflicts.",
+      )
+        .replace("%s", String(result.pulled))
+        .replace("%s", String(result.pushed))
+        .replace("%s", String(result.deletedRemote))
+        .replace("%s", String(result.deletedLocal))
+        .replace("%s", String((result as any).conflicts ?? 0));
+
+      console.log(message);
+
+      const dialog = new Adw.MessageDialog({
+        transient_for: this.active_window ?? undefined,
+        heading: _("Notes synced"),
+        body: message,
+      });
+      dialog.add_response("ok", _("OK"));
+      dialog.set_default_response("ok");
+      dialog.present();
+    } catch (e: any) {
+      console.error("Sync failed", e);
+      const dialog = new Adw.MessageDialog({
+        transient_for: this.active_window ?? undefined,
+        heading: _("Sync failed"),
+        body: String(e?.message || e),
+      });
+      dialog.add_response("ok", _("OK"));
+      dialog.set_default_response("ok");
+      dialog.present();
+    } finally {
+      this._syncInFlight = false;
+    }
   }
 
   public vfunc_shutdown() {
@@ -292,6 +502,18 @@ export class Application extends Adw.Application {
     const save = new Gio.SimpleAction({ name: "save" });
     save.connect("activate", () => this.save());
     this.add_action(save);
+
+    const sync = new Gio.SimpleAction({ name: "sync" });
+    sync.connect("activate", () => {
+      void this.sync_now();
+    });
+    this.add_action(sync);
+
+    const syncAccount = new Gio.SimpleAction({ name: "sync-account" });
+    syncAccount.connect("activate", () => {
+      this.show_sync_account_dialog();
+    });
+    this.add_action(syncAccount);
 
     this.add_action(settings.create_action("color-scheme"));
 
@@ -447,6 +669,7 @@ export class Application extends Adw.Application {
     if (found_id !== undefined) this.notes_list.splice(found_id, 1, []);
     if (found_window) found_window.close();
 
+    recordDeletion(uuid);
     delete_note(uuid);
   }
 
@@ -479,18 +702,7 @@ export class Application extends Adw.Application {
 
   new_note() {
     const note = Note.generate();
-
-    note.connect("notify::modified", () => {
-      save_note(note);
-    });
-
-    // changing open doesn't change modified
-    note.connect("notify::open", () => {
-      save_note(note);
-    });
-
     this.notes_list.append(note);
-
     this.show_note(note.uuid);
   }
 
@@ -549,5 +761,7 @@ export class Application extends Adw.Application {
     }
     setColorScheme();
     settings.connect("changed::color-scheme", setColorScheme);
+
+    this.start_live_sync();
   }
 }

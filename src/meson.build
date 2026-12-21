@@ -8,6 +8,7 @@ sources = [
   'notes.ts',
   'styleselector.ts',
   'store.ts',
+  'sync.ts',
   'themeselector.ts',
   'view.ts',
   'window.ts',

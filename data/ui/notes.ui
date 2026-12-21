@@ -123,6 +123,16 @@
     </section>
     <section>
       <item>
+        <attribute name="label" translatable="yes">Sync Now</attribute>
+        <attribute name="action">app.sync</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">Sync Account…</attribute>
+        <attribute name="action">app.sync-account</attribute>
+      </item>
+    </section>
+    <section>
+      <item>
         <attribute name="label" translatable="yes">Keyboard Shortcuts</attribute>
         <attribute name="action">win.show-help-overlay</attribute>
       </item>
