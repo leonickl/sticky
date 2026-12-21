@@ -48,6 +48,7 @@ export class StickyNotes extends Adw.ApplicationWindow {
           "scrolled",
           "menu_button",
           "stack",
+          "window_title",
         ],
         Signals: {
           "note-activated": {
@@ -73,6 +74,7 @@ export class StickyNotes extends Adw.ApplicationWindow {
   declare _scrolled: Gtk.ScrolledWindow;
   declare _menu_button: Gtk.MenuButton;
   declare _stack: Gtk.Stack;
+  declare _window_title: Adw.WindowTitle;
 
   cards: StickyNoteCard[] = [];
 
@@ -139,7 +141,11 @@ export class StickyNotes extends Adw.ApplicationWindow {
   set_mode(mode: "notes" | "trash") {
     this.mode = mode;
     if (mode === "trash") {
-      this.set_title?.(_("Wastebasket") as any);
+      this.title = _("Wastebasket");
+      this._window_title.title = _("Wastebasket");
+    } else {
+      this.title = _("Sticky Notes");
+      this._window_title.title = _("Sticky Notes");
     }
     this.refresh();
   }

@@ -28,7 +28,7 @@
               </object>
             </child>
             <property name="title-widget">
-              <object class="AdwWindowTitle">
+              <object class="AdwWindowTitle" id="window_title">
                 <property name="title" translatable="yes">Sticky Notes</property>
               </object>
             </property>

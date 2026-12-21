@@ -450,6 +450,49 @@ function appView(): string {
   const notes = sortedNotes();
   const sel = selectedNote();
   const isTrash = state.page === "trash";
+  const isMobile = window.innerWidth <= 900;
+
+  const editor = sel
+    ? `
+      <div class="editor panel style-${styleClass(sel.style)}">
+        <div class="editor-header">
+          <div class="editor-title-wrap">
+            <div class="editor-label">${isTrash ? "Wastebasket (read-only)" : "Editing"}</div>
+            <div class="editor-title">${escapeHtml(noteTitle(sel.content))}</div>
+          </div>
+          <div class="editor-actions">
+            <button class="btn btn-ghost btn-small" id="close-editor" type="button">Close</button>
+            ${isTrash
+              ? `<button class="btn btn-primary btn-small" id="restore-note" type="button">Restore</button>`
+              : `<button class="btn btn-danger btn-small" id="delete-note" type="button">Delete</button>`}
+          </div>
+        </div>
+        ${isTrash ? "" : `<div class="style-picker" aria-label="Note style">
+          ${STYLES.map((s) => {
+            const name = STYLE_NAMES[s];
+            const cls = styleClass(s);
+            const on = sel.style === s ? "selected" : "";
+            return `<button class="style-dot style-dot-${cls} ${on}" data-style="${s}" type="button" title="${name}" aria-label="${name}" aria-pressed="${sel.style === s}"></button>`;
+          }).join("")}
+          <span class="style-name muted small">${STYLE_NAMES[sel.style]}</span>
+        </div>`}
+        <textarea class="editor-input" id="editor" placeholder="Write your note…" spellcheck="false" ${isTrash ? "readonly" : ""}>${escapeHtml(sel.content)}</textarea>
+        <div class="editor-meta muted small">
+          <span>${isTrash ? `Deleted ${escapeHtml(formatDate(sel.deleted_at || sel.modified_at))}` : `Last modified ${escapeHtml(formatDate(sel.modified_at))}`}</span>
+          <span class="sync-hint">${isTrash ? "In wastebasket" : "Saved to Supabase"}</span>
+        </div>
+      </div>
+    `
+    : `
+      <div class="editor panel editor-placeholder">
+        <div class="placeholder-inner">
+          <div class="placeholder-icon">${isTrash ? "🗑️" : "✍️"}</div>
+          <h3>${isTrash ? "Wastebasket" : "Pick a note to edit"}</h3>
+          <p class="muted">${isTrash ? "Deleted notes appear here. This view is read-only." : "Select a note from the list, or create a new one. Your changes sync to Supabase so you can see them on your desktop app and phone."}</p>
+          ${isTrash ? `<button class="btn btn-ghost" id="back-notes-2" type="button">Back to notes</button>` : `<button class="btn btn-primary" id="placeholder-create" type="button">New note</button>`}
+        </div>
+      </div>
+    `;
 
   const list = notes.length
     ? `<div class="notes-grid">
@@ -457,7 +500,7 @@ function appView(): string {
           .map((n) => {
             const active = n.id === state.selectedId ? "active" : "";
             const preview = escapeHtml(n.content.trim().slice(0, 140) || "Empty note");
-            return `
+            const card = `
               <button class="note-card style-${styleClass(n.style)} ${active}" data-select="${n.id}" type="button">
                 <div class="note-card-top">
                   <span class="note-card-title">${escapeHtml(noteTitle(n.content))}</span>
@@ -465,6 +508,10 @@ function appView(): string {
                 </div>
                 <p class="note-card-preview">${preview}</p>
               </button>`;
+            if (isMobile && sel && n.id === sel.id) {
+              return `<div class="note-card-wrap">${card}<div class="inline-editor">${editor}</div></div>`;
+            }
+            return card;
           })
           .join("")}
       </div>`
