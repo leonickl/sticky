@@ -9,11 +9,21 @@ import {
   type Note,
   type NoteStyle,
 } from "./types";
+import {
+  getAllLocalNotes,
+  getLocalNote,
+  putLocalNote,
+  putLocalNotes,
+  makeConflictContent,
+  hasConflictMarkers,
+  type LocalNoteRecord,
+} from "./offline";
 
 type View = "loading" | "config" | "auth" | "app";
 
 interface State {
   view: View;
+  userId: string | null;
   userEmail: string | null;
   notes: Note[];
   selectedId: string | null;
@@ -24,10 +34,12 @@ interface State {
   busy: boolean;
   status: string | null;
   page: "notes" | "trash";
+  online: boolean;
 }
 
 const state: State = {
   view: "loading",
+  userId: null,
   userEmail: null,
   notes: [],
   selectedId: null,
@@ -38,6 +50,7 @@ const state: State = {
   busy: false,
   status: null,
   page: "notes",
+  online: navigator.onLine,
 };
 
 const app = document.getElementById("app")!;
@@ -158,20 +171,26 @@ async function bootstrap() {
     return;
   }
 
+  window.addEventListener("online", () => { state.online = true; setStatus("Back online — syncing…"); void syncWithServer(); });
+  window.addEventListener("offline", () => { state.online = false; setStatus("Offline — changes will be saved locally"); render(); });
+
   const { data } = await supabase.auth.getSession();
   const session = data.session;
   if (session?.user) {
+    state.userId = session.user.id;
     state.userEmail = session.user.email ?? null;
     state.view = "app";
     render();
     await loadNotes();
     subscribeNotes();
   } else {
+    // If offline and we have no session, we can't show user data safely.
     setState({ view: "auth" });
   }
 
   supabase.auth.onAuthStateChange(async (_event, session) => {
     const user = session?.user ?? null;
+    state.userId = user?.id ?? null;
     state.userEmail = user?.email ?? null;
     if (user) {
       state.view = "app";
@@ -185,27 +204,178 @@ async function bootstrap() {
       setState({ view: "auth" });
     }
   });
+
+  // periodic sync
+  window.setInterval(() => { void syncWithServer(); }, 20000);
 }
 
-async function loadNotes() {
-  state.busy = true;
-  render();
-  const { data, error } = await supabase
-    .from("notes")
-    .select("*")
-    .order("modified_at", { ascending: false });
-  state.busy = false;
-  if (error) {
-    setStatus(`Error: ${error.message}`);
-    render();
-    return;
-  }
-  state.notes = (data as Note[]) || [];
-  // keep selection if it still exists
+async function loadLocalNotes() {
+  if (!state.userId) return;
+  const records = await getAllLocalNotes(state.userId);
+  state.notes = records.map((r) => r.note).sort((a, b) => +new Date(b.modified_at) - +new Date(a.modified_at));
   if (state.selectedId && !state.notes.some((n) => n.id === state.selectedId)) {
     state.selectedId = null;
   }
+}
+
+async function saveLocalNote(note: Note, opts?: { dirty?: boolean; lastSyncedModifiedAt?: string | null; lastSyncedContent?: string | null }) {
+  if (!state.userId) return;
+  const existing = await getLocalNote(note.id);
+  const record: LocalNoteRecord = {
+    id: note.id,
+    userId: state.userId,
+    note,
+    dirty: opts?.dirty ?? existing?.dirty ?? false,
+    lastSyncedModifiedAt: opts?.lastSyncedModifiedAt !== undefined ? opts.lastSyncedModifiedAt : (existing?.lastSyncedModifiedAt ?? null),
+    lastSyncedContent: opts?.lastSyncedContent !== undefined ? opts.lastSyncedContent : (existing?.lastSyncedContent ?? null),
+  };
+  await putLocalNote(record);
+}
+
+async function markDirtyAndSave(note: Note) {
+  const existing = await getLocalNote(note.id);
+  await saveLocalNote(note, {
+    dirty: true,
+    lastSyncedModifiedAt: existing?.lastSyncedModifiedAt ?? null,
+    lastSyncedContent: existing?.lastSyncedContent ?? null,
+  });
+}
+
+function mergeConflict(localContent: string, remoteContent: string): string {
+  if (localContent === remoteContent) return localContent;
+  if (hasConflictMarkers(localContent)) return localContent;
+  return makeConflictContent(localContent, remoteContent);
+}
+
+let syncing = false;
+
+async function syncWithServer() {
+  if (!state.userId || !state.online || syncing) return;
+  syncing = true;
+  state.busy = true;
   render();
+  try {
+    const localRecords = await getAllLocalNotes(state.userId);
+    const localById = new Map(localRecords.map((r) => [r.id, r]));
+
+    // Push dirty notes first (never lose local edits).
+    for (const rec of localRecords) {
+      if (!rec.dirty) continue;
+      const note = rec.note;
+      const payload = {
+        id: note.id,
+        content: note.content,
+        style: note.style,
+        tags: note.tags,
+        modified_at: note.modified_at,
+        width: note.width,
+        height: note.height,
+        is_open: note.is_open,
+        version: note.version,
+        deleted_at: note.deleted_at ?? null,
+      };
+      const { data, error } = await supabase
+        .from("notes")
+        .upsert(payload, { onConflict: "id" })
+        .select()
+        .single();
+      if (!error && data) {
+        const saved = data as Note;
+        // If server accepted, mark clean only if local hasn't changed since we sent.
+        const current = await getLocalNote(note.id);
+        if (current && current.dirty && current.note.modified_at === note.modified_at && current.note.content === note.content && current.note.deleted_at === note.deleted_at) {
+          await putLocalNote({
+            ...current,
+            note: saved,
+            dirty: false,
+            lastSyncedModifiedAt: saved.modified_at,
+            lastSyncedContent: saved.content,
+          });
+          localById.set(note.id, { ...current, note: saved, dirty: false, lastSyncedModifiedAt: saved.modified_at, lastSyncedContent: saved.content });
+        }
+      }
+      // on error keep dirty
+    }
+
+    // Pull remote notes.
+    const { data, error } = await supabase.from("notes").select("*").order("modified_at", { ascending: false });
+    if (error) throw error;
+    const remoteNotes = (data as Note[]) || [];
+    const remoteById = new Map(remoteNotes.map((n) => [n.id, n]));
+
+    for (const remote of remoteNotes) {
+      const local = localById.get(remote.id);
+      if (!local) {
+        const rec: LocalNoteRecord = {
+          id: remote.id,
+          userId: state.userId,
+          note: remote,
+          dirty: false,
+          lastSyncedModifiedAt: remote.modified_at,
+          lastSyncedContent: remote.content,
+        };
+        await putLocalNote(rec);
+        localById.set(remote.id, rec);
+        continue;
+      }
+
+      if (local.dirty) {
+        // Local has unsynced changes. If remote also changed, merge safely.
+        const remoteChanged = !local.lastSyncedModifiedAt || remote.modified_at !== local.lastSyncedModifiedAt || remote.content !== (local.lastSyncedContent ?? "");
+        const localChanged = local.note.content !== (local.lastSyncedContent ?? "") || local.note.deleted_at !== (remote.deleted_at ?? null) || local.note.modified_at !== local.lastSyncedModifiedAt;
+        if (remoteChanged && localChanged && remote.content !== local.note.content) {
+          const merged = mergeConflict(local.note.content, remote.content);
+          const mergedNote: Note = { ...local.note, content: merged, modified_at: new Date().toISOString() };
+          await putLocalNote({ ...local, note: mergedNote, dirty: true, lastSyncedModifiedAt: remote.modified_at, lastSyncedContent: remote.content });
+          localById.set(remote.id, { ...local, note: mergedNote, dirty: true, lastSyncedModifiedAt: remote.modified_at, lastSyncedContent: remote.content });
+        } else if (remoteChanged && !localChanged) {
+          await putLocalNote({ ...local, note: remote, dirty: false, lastSyncedModifiedAt: remote.modified_at, lastSyncedContent: remote.content });
+          localById.set(remote.id, { ...local, note: remote, dirty: false, lastSyncedModifiedAt: remote.modified_at, lastSyncedContent: remote.content });
+        }
+        // if local changed only, keep dirty (will be pushed next round)
+        continue;
+      }
+
+      // Local clean: accept remote if newer/different.
+      if (remote.modified_at !== local.note.modified_at || remote.content !== local.note.content || remote.deleted_at !== local.note.deleted_at) {
+        await putLocalNote({ ...local, note: remote, dirty: false, lastSyncedModifiedAt: remote.modified_at, lastSyncedContent: remote.content });
+        localById.set(remote.id, { ...local, note: remote, dirty: false, lastSyncedModifiedAt: remote.modified_at, lastSyncedContent: remote.content });
+      } else {
+        // keep synced metadata fresh
+        if (local.lastSyncedModifiedAt !== remote.modified_at) {
+          await putLocalNote({ ...local, lastSyncedModifiedAt: remote.modified_at, lastSyncedContent: remote.content });
+        }
+      }
+    }
+
+    // Remote missing notes: if local is clean and was synced before, it was deleted on server? keep local (no data loss).
+    // If local dirty/new, push happened above.
+    for (const [id, local] of localById) {
+      if (remoteById.has(id)) continue;
+      if (local.dirty) {
+        // try push again later; keep
+      } else {
+        // Keep local copy to avoid data loss; mark dirty so it gets pushed back.
+        await putLocalNote({ ...local, dirty: true });
+      }
+    }
+
+    await loadLocalNotes();
+    render();
+  } catch (e: any) {
+    console.warn("Sync failed", e);
+    setStatus(state.online ? `Sync failed: ${e?.message || e}` : "Offline — changes saved locally");
+  } finally {
+    syncing = false;
+    state.busy = false;
+    render();
+  }
+}
+
+async function loadNotes() {
+  await loadLocalNotes();
+  render();
+  void syncWithServer();
 }
 
 async function signIn(email: string, password: string) {
@@ -242,9 +412,11 @@ async function signOut() {
 }
 
 async function createNote() {
+  if (!state.userId) return;
   const now = new Date().toISOString();
-  const note: Partial<Note> = {
+  const note: Note = {
     id: uid(),
+    user_id: state.userId,
     content: "",
     style: 1,
     tags: [],
@@ -255,18 +427,11 @@ async function createNote() {
     version: 1,
     deleted_at: null,
   };
-  const { data, error } = await supabase
-    .from("notes")
-    .insert(note)
-    .select()
-    .single();
-  if (error) {
-    setStatus(`Could not create note: ${error.message}`);
-    return;
-  }
-  state.notes.unshift(data as Note);
-  state.selectedId = (data as Note).id;
+  state.notes.unshift(note);
+  state.selectedId = note.id;
+  await markDirtyAndSave(note);
   render();
+  void syncWithServer();
   // focus editor
   const ta = document.querySelector<HTMLTextAreaElement>("#editor");
   ta?.focus();
@@ -281,63 +446,33 @@ async function updateNote(id: string, patch: Partial<Note>) {
     modified_at: new Date().toISOString(),
   };
   state.notes[idx] = updated;
-  // optimistic render
+  await markDirtyAndSave(updated);
   render();
-
-  const { error } = await supabase
-    .from("notes")
-    .update({
-      content: updated.content,
-      style: updated.style,
-      tags: updated.tags,
-      modified_at: updated.modified_at,
-      is_open: updated.is_open,
-      width: updated.width,
-      height: updated.height,
-      version: updated.version,
-    })
-    .eq("id", id);
-
-  if (error) {
-    setStatus(`Save failed: ${error.message}`);
-  }
+  void syncWithServer();
 }
 
 async function deleteNote(id: string) {
   const note = state.notes.find((n) => n.id === id);
   const label = note ? noteTitle(note.content) : "this note";
   if (!confirm(`Move "${label}" to the wastebasket?`)) return;
-  const prev = [...state.notes];
   const now = new Date().toISOString();
-  state.notes = state.notes.map((n) => n.id === id ? { ...n, deleted_at: now, modified_at: now, is_open: false } : n);
+  const updated = state.notes.map((n) => n.id === id ? { ...n, deleted_at: now, modified_at: now, is_open: false } : n);
+  state.notes = updated;
   if (state.selectedId === id) state.selectedId = null;
+  const noteUpdated = state.notes.find((n) => n.id === id);
+  if (noteUpdated) await markDirtyAndSave(noteUpdated);
   render();
-  const { error } = await supabase
-    .from("notes")
-    .update({ deleted_at: now, modified_at: now, is_open: false })
-    .eq("id", id);
-  if (error) {
-    state.notes = prev;
-    render();
-    setStatus(`Delete failed: ${error.message}`);
-  }
+  void syncWithServer();
 }
 
 async function restoreNote(id: string) {
-  const prev = [...state.notes];
   const now = new Date().toISOString();
   state.notes = state.notes.map((n) => n.id === id ? { ...n, deleted_at: null, modified_at: now } : n);
   if (state.selectedId === id) state.selectedId = null;
+  const noteUpdated = state.notes.find((n) => n.id === id);
+  if (noteUpdated) await markDirtyAndSave(noteUpdated);
   render();
-  const { error } = await supabase
-    .from("notes")
-    .update({ deleted_at: null, modified_at: now })
-    .eq("id", id);
-  if (error) {
-    state.notes = prev;
-    render();
-    setStatus(`Restore failed: ${error.message}`);
-  }
+  void syncWithServer();
 }
 
 function render() {
@@ -509,7 +644,7 @@ function appView(): string {
                 <p class="note-card-preview">${preview}</p>
               </button>`;
             if (isMobile && sel && n.id === sel.id) {
-              return `<div class="note-card-wrap">${card}<div class="inline-editor">${editor}</div></div>`;
+              return `<div class="inline-editor">${editor}</div>`;
             }
             return card;
           })
@@ -522,48 +657,6 @@ function appView(): string {
         ${(!state.filter && !isTrash) ? `<button class="btn btn-primary" id="empty-create" type="button">New note</button>` : ""}
         ${(isTrash) ? `<button class="btn btn-ghost" id="back-notes-3" type="button">Back to notes</button>` : ""}
       </div>`;
-
-  const editor = sel
-    ? `
-      <div class="editor panel style-${styleClass(sel.style)}">
-        <div class="editor-header">
-          <div class="editor-title-wrap">
-            <div class="editor-label">${isTrash ? "Wastebasket (read-only)" : "Editing"}</div>
-            <div class="editor-title">${escapeHtml(noteTitle(sel.content))}</div>
-          </div>
-          <div class="editor-actions">
-            <button class="btn btn-ghost btn-small" id="close-editor" type="button">Close</button>
-            ${isTrash
-              ? `<button class="btn btn-primary btn-small" id="restore-note" type="button">Restore</button>`
-              : `<button class="btn btn-danger btn-small" id="delete-note" type="button">Delete</button>`}
-          </div>
-        </div>
-        ${isTrash ? "" : `<div class="style-picker" aria-label="Note style">
-          ${STYLES.map((s) => {
-            const name = STYLE_NAMES[s];
-            const cls = styleClass(s);
-            const on = sel.style === s ? "selected" : "";
-            return `<button class="style-dot style-dot-${cls} ${on}" data-style="${s}" type="button" title="${name}" aria-label="${name}" aria-pressed="${sel.style === s}"></button>`;
-          }).join("")}
-          <span class="style-name muted small">${STYLE_NAMES[sel.style]}</span>
-        </div>`}
-        <textarea class="editor-input" id="editor" placeholder="Write your note…" spellcheck="false" ${isTrash ? "readonly" : ""}>${escapeHtml(sel.content)}</textarea>
-        <div class="editor-meta muted small">
-          <span>${isTrash ? `Deleted ${escapeHtml(formatDate(sel.deleted_at || sel.modified_at))}` : `Last modified ${escapeHtml(formatDate(sel.modified_at))}`}</span>
-          <span class="sync-hint">${isTrash ? "In wastebasket" : "Saved to Supabase"}</span>
-        </div>
-      </div>
-    `
-    : `
-      <div class="editor panel editor-placeholder">
-        <div class="placeholder-inner">
-          <div class="placeholder-icon">${isTrash ? "🗑️" : "✍️"}</div>
-          <h3>${isTrash ? "Wastebasket" : "Pick a note to edit"}</h3>
-          <p class="muted">${isTrash ? "Deleted notes appear here. This view is read-only." : "Select a note from the list, or create a new one. Your changes sync to Supabase so you can see them on your desktop app and phone."}</p>
-          ${isTrash ? `<button class="btn btn-ghost" id="back-notes-2" type="button">Back to notes</button>` : `<button class="btn btn-primary" id="placeholder-create" type="button">New note</button>`}
-        </div>
-      </div>
-    `;
 
   return `
     <div class="toolbar">
@@ -587,9 +680,9 @@ function appView(): string {
         </div>
         ${list}
       </section>
-      <section class="editor-pane">
+      ${isMobile ? "" : `<section class="editor-pane">
         ${editor}
-      </section>
+      </section>`}
     </div>
   `;
 }
@@ -632,8 +725,8 @@ function wireApp() {
       if (!id) return;
       state.selectedId = id;
       render();
-      if (window.innerWidth < 900) {
-        document.querySelector(".editor-pane")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (window.innerWidth <= 900) {
+        document.querySelector(".inline-editor")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
     });
   });
@@ -688,20 +781,18 @@ async function persistContent(id: string) {
   const note = state.notes.find((n) => n.id === id);
   if (!note) return;
   pendingSaveId = id;
-  const { error } = await supabase
-    .from("notes")
-    .update({
-      content: note.content,
-      modified_at: note.modified_at,
-      version: note.version,
-    })
-    .eq("id", id);
-  if (pendingSaveId === id) pendingSaveId = null;
-  if (error) {
-    setStatus(`Save failed: ${error.message}`);
-  } else {
-    // subtle confirmation via status only on first? keep quiet to avoid noise
+  try {
+    await markDirtyAndSave(note);
+    void syncWithServer();
+  } finally {
+    if (pendingSaveId === id) pendingSaveId = null;
   }
+}
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    void navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("SW registration failed", e));
+  });
 }
 
 bootstrap().catch((err) => {
