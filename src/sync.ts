@@ -31,6 +31,7 @@ interface RemoteNote {
   height: number;
   is_open: boolean;
   version: number;
+  deleted_at?: string | null;
 }
 
 interface Tombstones {
@@ -366,6 +367,7 @@ function localToRemote(note: Note): RemoteNote {
     height: note.height,
     is_open: note.open,
     version: note.v || 1,
+    deleted_at: (note as any).deleted_at ?? null,
   };
 }
 
@@ -380,6 +382,7 @@ function remoteToINote(remote: RemoteNote): INote {
     width: remote.width ?? 300,
     height: remote.height ?? 500,
     open: !!remote.is_open,
+    deleted_at: remote.deleted_at ?? null,
   };
 }
 
@@ -390,6 +393,7 @@ function applyRemoteToLocal(local: Note, remote: RemoteNote) {
   local.width = remote.width ?? local.width;
   local.height = remote.height ?? local.height;
   local.open = !!remote.is_open;
+  (local as any).deleted_at = remote.deleted_at ?? null;
   local.modified_date = new Date(remote.modified_at || Date.now());
 }
 
@@ -509,6 +513,38 @@ function syncNotesBlocking(cfg: SupabaseConfig, notesList: Gio.ListStore<Note>):
 
       const localContent = local.content ?? "";
       const remoteContent = remote.content ?? "";
+      const localDeleted = (local as any).deleted_at ?? null;
+      const remoteDeleted = remote.deleted_at ?? null;
+      if (Boolean(localDeleted) !== Boolean(remoteDeleted) || localDeleted !== remoteDeleted) {
+        // Propagate soft-delete state (wastebasket) using modified_at.
+        if (remoteTime > localTime + 1000) {
+          applyRemoteToLocal(local, remote);
+          save_note(local);
+          syncState[remote.id] = { lastSyncedModifiedAt: remote.modified_at, lastSyncedContent: remoteContent };
+          result.pulled++;
+          continue;
+        } else if (localTime > remoteTime + 1000) {
+          upsertRemoteNote(soup, cfg, headers, local);
+          syncState[remote.id] = { lastSyncedModifiedAt: local.modified_date.toISOString(), lastSyncedContent: localContent };
+          result.pushed++;
+          continue;
+        } else {
+          // If timestamps are effectively equal, prefer deleted state.
+          if (remoteDeleted && !localDeleted) {
+            applyRemoteToLocal(local, remote);
+            save_note(local);
+            result.pulled++;
+          } else if (localDeleted && !remoteDeleted) {
+            upsertRemoteNote(soup, cfg, headers, local);
+            result.pushed++;
+          } else {
+            applyRemoteToLocal(local, remote);
+            save_note(local);
+          }
+          syncState[remote.id] = { lastSyncedModifiedAt: remote.modified_at || local.modified_date.toISOString(), lastSyncedContent: remoteContent };
+          continue;
+        }
+      }
       if (localContent === remoteContent) {
         // Content same; sync metadata/fields by newer timestamp.
         if (remoteTime > localTime + 1000) {

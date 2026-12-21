@@ -56,6 +56,9 @@ export class StickyNotes extends Adw.ApplicationWindow {
           deleted: {
             param_types: [GObject.TYPE_STRING],
           },
+          restored: {
+            param_types: [GObject.TYPE_STRING],
+          },
         },
       },
       this,
@@ -77,6 +80,8 @@ export class StickyNotes extends Adw.ApplicationWindow {
 
   last_model: Gtk.SelectionModel<Note>;
   sorter: Gtk.Sorter;
+  mode: "notes" | "trash" = "notes";
+  _filter?: Gtk.CustomFilter;
 
   get query() {
     return this._search_entry.text.toLowerCase();
@@ -92,8 +97,10 @@ export class StickyNotes extends Adw.ApplicationWindow {
     const card = list_item.get_child() as StickyNoteCard;
     const note = list_item.get_item() as Note;
 
-    card.show_visible_image = note.open;
+    card.show_visible_image = this.mode === "trash" ? false : note.open;
+    card.set_trash_mode(this.mode === "trash");
     card.connect("deleted", (_) => this.emit("deleted", note.uuid));
+    card.connect("restored", (_) => this.emit("restored", note.uuid));
 
     card.note = note;
 
@@ -120,7 +127,21 @@ export class StickyNotes extends Adw.ApplicationWindow {
   activate_cb(list: Gtk.ListView, position: number) {
     const item = list.get_model()?.get_item(position) as Note | undefined;
     if (!item) return;
+    if (this.mode === "trash") return; // non-editable
     this.emit("note-activated", item.uuid);
+  }
+
+  refresh() {
+    this._filter?.changed(Gtk.FilterChange.DIFFERENT);
+    this.set_status();
+  }
+
+  set_mode(mode: "notes" | "trash") {
+    this.mode = mode;
+    if (mode === "trash") {
+      this.set_title?.(_("Wastebasket") as any);
+    }
+    this.refresh();
   }
 
   constructor(
@@ -144,9 +165,16 @@ export class StickyNotes extends Adw.ApplicationWindow {
     factory.connect("bind", this.bind_cb.bind(this));
     factory.connect("unbind", this.unbind_cb.bind(this));
 
-    const filter = Gtk.CustomFilter.new((note) => {
+    const filter = Gtk.CustomFilter.new((item) => {
+      const note = item as Note;
+      const isDeleted = !!note.deleted_at;
+      if (this.mode === "trash") {
+        if (!isDeleted) return false;
+      } else {
+        if (isDeleted) return false;
+      }
       const query = this.query;
-      const content = (note as Note).content.toLowerCase();
+      const content = note.content.toLowerCase();
       if (!query.replace(/\s/g, "")) return true;
       return content.includes(query);
     });
@@ -176,6 +204,8 @@ export class StickyNotes extends Adw.ApplicationWindow {
 
     this._notes_box.set_factory(factory);
     this._notes_box.set_model(this.last_model);
+
+    this._filter = filter;
 
     this._search_entry.connect("search-changed", () => {
       const query = this.query.toLowerCase();

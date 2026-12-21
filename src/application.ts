@@ -44,6 +44,7 @@ import { clearSession, getSyncConfigPath, hasSyncConfig, loadSyncConfig, recordD
 
 export class Application extends Adw.Application {
   private window: StickyNotes | null = null;
+  private trash_window: StickyNotes | null = null;
   private note_windows: Window[] = [];
 
   static {
@@ -397,7 +398,7 @@ export class Application extends Adw.Application {
       if (settings.get_boolean("show-all-notes")) this.all_notes();
 
       this.foreach_note((note) => {
-        if (note.open) {
+        if (note.open && !note.deleted_at) {
           if (has_one_open == false) has_one_open = true;
           this.show_note(note.uuid);
         }
@@ -405,9 +406,10 @@ export class Application extends Adw.Application {
 
       if (!has_one_open) {
         const last_open_note = this.notes_array()
+          .filter((n) => !n.deleted_at)
           .sort((a, b) => b.modified.compare(a.modified))[0];
 
-        if (has_one_open) {
+        if (last_open_note) {
           this.show_note(last_open_note.uuid);
         } else {
           settings.set_boolean("show-all-notes", true);
@@ -473,6 +475,12 @@ export class Application extends Adw.Application {
       });
     });
     this.add_action(all_notes);
+
+    const wastebasket = new Gio.SimpleAction({ name: "wastebasket" });
+    wastebasket.connect("activate", () => {
+      this.show_wastebasket();
+    });
+    this.add_action(wastebasket);
 
     const open_link = new Gio.SimpleAction({
       name: "open-link",
@@ -546,7 +554,7 @@ export class Application extends Adw.Application {
 
     const filter = Gtk.CustomFilter.new((item) => {
       const note = item as Note;
-      return this.is_note_open(note.uuid);
+      return !note.deleted_at && this.is_note_open(note.uuid);
     });
 
     const notes = Gtk.FilterListModel.new(
@@ -663,14 +671,38 @@ export class Application extends Adw.Application {
   }
 
   delete_note(uuid: string) {
-    const found_id = this.find_note_id(uuid);
+    const note = this.find_note(uuid);
     const found_window = this.find_open_window(uuid);
 
-    if (found_id !== undefined) this.notes_list.splice(found_id, 1, []);
     if (found_window) found_window.close();
 
-    recordDeletion(uuid);
-    delete_note(uuid);
+    if (note) {
+      note.deleted_at = new Date().toISOString();
+      note.open = false;
+      note.modified_date = new Date();
+      save_note(note);
+      this.emit_notes_changed();
+    } else {
+      // fallback for unknown note
+      recordDeletion(uuid);
+      delete_note(uuid);
+    }
+  }
+
+  restore_note(uuid: string) {
+    const note = this.find_note(uuid);
+    if (!note) return;
+    note.deleted_at = null;
+    note.modified_date = new Date();
+    save_note(note);
+    this.emit_notes_changed();
+  }
+
+  emit_notes_changed() {
+    // Force list/filter refresh for views that use custom filters.
+    this.notes_list.items_changed(0, this.notes_list.n_items, this.notes_list.n_items);
+    this.window?.refresh();
+    this.trash_window?.refresh();
   }
 
   all_notes() {
@@ -698,6 +730,28 @@ export class Application extends Adw.Application {
     settings.set_boolean("show-all-notes", true);
 
     this.window.present();
+  }
+
+  show_wastebasket() {
+    if (!this.trash_window) {
+      this.trash_window = new StickyNotes({
+        application: this,
+        title: _("Wastebasket"),
+      } as any);
+      this.trash_window.set_mode("trash");
+
+      this.trash_window.connect("restored", (_: any, uuid: string) => {
+        this.restore_note(uuid);
+      });
+
+      this.trash_window.connect("close-request", () => {
+        this.trash_window = null;
+      });
+
+      this.trash_window.add_controller(this.new_controller());
+    }
+
+    this.trash_window.present();
   }
 
   new_note() {

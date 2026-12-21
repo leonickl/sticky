@@ -23,6 +23,7 @@ interface State {
   authMessage: string | null;
   busy: boolean;
   status: string | null;
+  page: "notes" | "trash";
 }
 
 const state: State = {
@@ -36,6 +37,7 @@ const state: State = {
   authMessage: null,
   busy: false,
   status: null,
+  page: "notes",
 };
 
 const app = document.getElementById("app")!;
@@ -73,6 +75,7 @@ function uid(): string {
 function sortedNotes(): Note[] {
   const q = state.filter.trim().toLowerCase();
   return [...state.notes]
+    .filter((n) => (state.page === "trash" ? !!n.deleted_at : !n.deleted_at))
     .filter((n) => !q || n.content.toLowerCase().includes(q))
     .sort((a, b) => +new Date(b.modified_at) - +new Date(a.modified_at));
 }
@@ -250,6 +253,7 @@ async function createNote() {
     height: 500,
     is_open: false,
     version: 1,
+    deleted_at: null,
   };
   const { data, error } = await supabase
     .from("notes")
@@ -302,16 +306,37 @@ async function updateNote(id: string, patch: Partial<Note>) {
 async function deleteNote(id: string) {
   const note = state.notes.find((n) => n.id === id);
   const label = note ? noteTitle(note.content) : "this note";
-  if (!confirm(`Delete "${label}"? This cannot be undone.`)) return;
-  const prev = state.notes;
-  state.notes = state.notes.filter((n) => n.id !== id);
+  if (!confirm(`Move "${label}" to the wastebasket?`)) return;
+  const prev = [...state.notes];
+  const now = new Date().toISOString();
+  state.notes = state.notes.map((n) => n.id === id ? { ...n, deleted_at: now, modified_at: now, is_open: false } : n);
   if (state.selectedId === id) state.selectedId = null;
   render();
-  const { error } = await supabase.from("notes").delete().eq("id", id);
+  const { error } = await supabase
+    .from("notes")
+    .update({ deleted_at: now, modified_at: now, is_open: false })
+    .eq("id", id);
   if (error) {
     state.notes = prev;
     render();
     setStatus(`Delete failed: ${error.message}`);
+  }
+}
+
+async function restoreNote(id: string) {
+  const prev = [...state.notes];
+  const now = new Date().toISOString();
+  state.notes = state.notes.map((n) => n.id === id ? { ...n, deleted_at: null, modified_at: now } : n);
+  if (state.selectedId === id) state.selectedId = null;
+  render();
+  const { error } = await supabase
+    .from("notes")
+    .update({ deleted_at: null, modified_at: now })
+    .eq("id", id);
+  if (error) {
+    state.notes = prev;
+    render();
+    setStatus(`Restore failed: ${error.message}`);
   }
 }
 
@@ -424,6 +449,7 @@ function wireAuth() {
 function appView(): string {
   const notes = sortedNotes();
   const sel = selectedNote();
+  const isTrash = state.page === "trash";
 
   const list = notes.length
     ? `<div class="notes-grid">
@@ -435,7 +461,7 @@ function appView(): string {
               <button class="note-card style-${styleClass(n.style)} ${active}" data-select="${n.id}" type="button">
                 <div class="note-card-top">
                   <span class="note-card-title">${escapeHtml(noteTitle(n.content))}</span>
-                  <span class="note-card-date">${escapeHtml(formatDate(n.modified_at))}</span>
+                  <span class="note-card-date">${escapeHtml(formatDate(isTrash ? (n.deleted_at || n.modified_at) : n.modified_at))}</span>
                 </div>
                 <p class="note-card-preview">${preview}</p>
               </button>`;
@@ -443,10 +469,11 @@ function appView(): string {
           .join("")}
       </div>`
     : `<div class="empty">
-        <div class="empty-icon">🗒️</div>
-        <h3>${state.filter ? "No matching notes" : "No notes yet"}</h3>
-        <p class="muted">${state.filter ? "Try a different search." : "Create your first sticky note and it will sync across your devices."}</p>
-        ${!state.filter ? `<button class="btn btn-primary" id="empty-create" type="button">New note</button>` : ""}
+        <div class="empty-icon">${isTrash ? "🗑️" : "🗒️"}</div>
+        <h3>${state.filter ? "No matching notes" : (isTrash ? "Wastebasket is empty" : "No notes yet")}</h3>
+        <p class="muted">${state.filter ? "Try a different search." : (isTrash ? "Deleted notes will appear here." : "Create your first sticky note and it will sync across your devices.")}</p>
+        ${(!state.filter && !isTrash) ? `<button class="btn btn-primary" id="empty-create" type="button">New note</button>` : ""}
+        ${(isTrash) ? `<button class="btn btn-ghost" id="back-notes-3" type="button">Back to notes</button>` : ""}
       </div>`;
 
   const editor = sel
@@ -454,15 +481,17 @@ function appView(): string {
       <div class="editor panel style-${styleClass(sel.style)}">
         <div class="editor-header">
           <div class="editor-title-wrap">
-            <div class="editor-label">Editing</div>
+            <div class="editor-label">${isTrash ? "Wastebasket (read-only)" : "Editing"}</div>
             <div class="editor-title">${escapeHtml(noteTitle(sel.content))}</div>
           </div>
           <div class="editor-actions">
             <button class="btn btn-ghost btn-small" id="close-editor" type="button">Close</button>
-            <button class="btn btn-danger btn-small" id="delete-note" type="button">Delete</button>
+            ${isTrash
+              ? `<button class="btn btn-primary btn-small" id="restore-note" type="button">Restore</button>`
+              : `<button class="btn btn-danger btn-small" id="delete-note" type="button">Delete</button>`}
           </div>
         </div>
-        <div class="style-picker" aria-label="Note style">
+        ${isTrash ? "" : `<div class="style-picker" aria-label="Note style">
           ${STYLES.map((s) => {
             const name = STYLE_NAMES[s];
             const cls = styleClass(s);
@@ -470,21 +499,21 @@ function appView(): string {
             return `<button class="style-dot style-dot-${cls} ${on}" data-style="${s}" type="button" title="${name}" aria-label="${name}" aria-pressed="${sel.style === s}"></button>`;
           }).join("")}
           <span class="style-name muted small">${STYLE_NAMES[sel.style]}</span>
-        </div>
-        <textarea class="editor-input" id="editor" placeholder="Write your note…" spellcheck="false">${escapeHtml(sel.content)}</textarea>
+        </div>`}
+        <textarea class="editor-input" id="editor" placeholder="Write your note…" spellcheck="false" ${isTrash ? "readonly" : ""}>${escapeHtml(sel.content)}</textarea>
         <div class="editor-meta muted small">
-          <span>Last modified ${escapeHtml(formatDate(sel.modified_at))}</span>
-          <span class="sync-hint">Saved to Supabase</span>
+          <span>${isTrash ? `Deleted ${escapeHtml(formatDate(sel.deleted_at || sel.modified_at))}` : `Last modified ${escapeHtml(formatDate(sel.modified_at))}`}</span>
+          <span class="sync-hint">${isTrash ? "In wastebasket" : "Saved to Supabase"}</span>
         </div>
       </div>
     `
     : `
       <div class="editor panel editor-placeholder">
         <div class="placeholder-inner">
-          <div class="placeholder-icon">✍️</div>
-          <h3>Pick a note to edit</h3>
-          <p class="muted">Select a note from the list, or create a new one. Your changes sync to Supabase so you can see them on your desktop app and phone.</p>
-          <button class="btn btn-primary" id="placeholder-create" type="button">New note</button>
+          <div class="placeholder-icon">${isTrash ? "🗑️" : "✍️"}</div>
+          <h3>${isTrash ? "Wastebasket" : "Pick a note to edit"}</h3>
+          <p class="muted">${isTrash ? "Deleted notes appear here. This view is read-only." : "Select a note from the list, or create a new one. Your changes sync to Supabase so you can see them on your desktop app and phone."}</p>
+          ${isTrash ? `<button class="btn btn-ghost" id="back-notes-2" type="button">Back to notes</button>` : `<button class="btn btn-primary" id="placeholder-create" type="button">New note</button>`}
         </div>
       </div>
     `;
@@ -492,12 +521,15 @@ function appView(): string {
   return `
     <div class="toolbar">
       <div class="toolbar-left">
-        <h2 class="section-title">Your notes</h2>
+        <h2 class="section-title">${isTrash ? "Wastebasket" : "Your notes"}</h2>
         <span class="count-pill">${notes.length}</span>
       </div>
       <div class="toolbar-right">
-        <input class="input search-input" id="search" type="search" placeholder="Search notes…" value="${escapeHtml(state.filter)}" />
-        <button class="btn btn-primary" id="new-note" type="button">+ New note</button>
+        <input class="input search-input" id="search" type="search" placeholder="Search ${isTrash ? "wastebasket" : "notes"}…" value="${escapeHtml(state.filter)}" />
+        ${isTrash
+          ? `<button class="btn btn-ghost" id="back-notes" type="button">← Back to notes</button>`
+          : `<button class="btn btn-ghost" id="open-trash" type="button">Wastebasket</button>
+             <button class="btn btn-primary" id="new-note" type="button">+ New note</button>`}
       </div>
     </div>
     <div class="workspace ${sel ? "has-editor" : ""}">
@@ -523,6 +555,10 @@ function wireApp() {
   document.getElementById("empty-create")?.addEventListener("click", () => void createNote());
   document.getElementById("placeholder-create")?.addEventListener("click", () => void createNote());
   document.getElementById("refresh-btn")?.addEventListener("click", () => void loadNotes());
+  document.getElementById("open-trash")?.addEventListener("click", () => { state.page = "trash"; state.selectedId = null; state.filter = ""; render(); });
+  document.getElementById("back-notes")?.addEventListener("click", () => { state.page = "notes"; state.selectedId = null; state.filter = ""; render(); });
+  document.getElementById("back-notes-2")?.addEventListener("click", () => { state.page = "notes"; state.selectedId = null; state.filter = ""; render(); });
+  document.getElementById("back-notes-3")?.addEventListener("click", () => { state.page = "notes"; state.selectedId = null; state.filter = ""; render(); });
   document.getElementById("close-editor")?.addEventListener("click", () => {
     state.selectedId = null;
     render();
@@ -560,6 +596,11 @@ function wireApp() {
     if (state.selectedId) void deleteNote(state.selectedId);
   });
 
+  const restore = document.getElementById("restore-note");
+  restore?.addEventListener("click", () => {
+    if (state.selectedId) void restoreNote(state.selectedId);
+  });
+
   document.querySelectorAll<HTMLElement>("[data-style]").forEach((el) => {
     el.addEventListener("click", () => {
       if (!state.selectedId) return;
@@ -569,7 +610,7 @@ function wireApp() {
   });
 
   const editor = document.getElementById("editor") as HTMLTextAreaElement | null;
-  if (editor && state.selectedId) {
+  if (editor && state.selectedId && state.page !== "trash") {
     const id = state.selectedId;
     editor.addEventListener("input", () => {
       const idx = state.notes.findIndex((n) => n.id === id);

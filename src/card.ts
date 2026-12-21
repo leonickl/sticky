@@ -39,6 +39,7 @@ export class StickyNoteCard extends Gtk.Box {
         "modified_label",
         "view_image",
         "delete_button",
+        "restore_button",
         "scrolled",
       ],
       Properties: {
@@ -52,6 +53,7 @@ export class StickyNoteCard extends Gtk.Box {
       },
       Signals: {
         deleted: {},
+        restored: {},
       },
     }, this);
   }
@@ -60,6 +62,7 @@ export class StickyNoteCard extends Gtk.Box {
   declare _modified_label: Gtk.Label;
   declare _view_image: Gtk.Image;
   declare _delete_button: Gtk.Button;
+  declare _restore_button: Gtk.Button;
 
   private _note?: Note;
   view: ReadonlyStickyNote;
@@ -77,6 +80,10 @@ export class StickyNoteCard extends Gtk.Box {
 
     this._scrolled.set_child(this.view);
     this._delete_button.connect("clicked", this.delete.bind(this));
+    this._restore_button.connect("clicked", () => {
+      if (!this._note) return;
+      this.emit("restored");
+    });
 
     if (note) this._note = this.note = note;
   }
@@ -116,6 +123,11 @@ export class StickyNoteCard extends Gtk.Box {
     }
 
     this.add_css_class(`style-${Style[style]}`);
+  }
+
+  set_trash_mode(trash: boolean) {
+    this._delete_button.visible = !trash;
+    this._restore_button.visible = trash;
   }
 
   delete() {

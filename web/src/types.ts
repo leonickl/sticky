@@ -17,6 +17,7 @@ export interface Note {
   height: number;
   is_open: boolean;
   version: number;
+  deleted_at?: string | null;
   created_at?: string;
   updated_at?: string;
 }

@@ -123,6 +123,12 @@
     </section>
     <section>
       <item>
+        <attribute name="label" translatable="yes">Wastebasket</attribute>
+        <attribute name="action">app.wastebasket</attribute>
+      </item>
+    </section>
+    <section>
+      <item>
         <attribute name="label" translatable="yes">Sync Now</attribute>
         <attribute name="action">app.sync</attribute>
       </item>

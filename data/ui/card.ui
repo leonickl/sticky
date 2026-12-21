@@ -34,6 +34,16 @@
           </object>
         </child>
         <child>
+          <object class="GtkButton" id="restore_button">
+            <property name="visible">false</property>
+            <property name="icon-name">edit-undo-symbolic</property>
+            <property name="tooltip-text" translatable="yes">Restore Note</property>
+            <style>
+              <class name="flat"/>
+            </style>
+          </object>
+        </child>
+        <child>
           <object class="GtkButton" id="delete_button">
             <property name="icon-name">user-trash-symbolic</property>
             <property name="tooltip-text" translatable="yes">Delete Note</property>

@@ -58,6 +58,7 @@ export interface INote {
   width: number;
   height: number;
   open: boolean;
+  deleted_at?: string | null;
 }
 
 export enum Style {
@@ -151,6 +152,7 @@ export class Note extends GObject.Object {
   width: number;
   height: number;
   open: boolean;
+  deleted_at: string | null;
 
   get tags() {
     const items = [];
@@ -206,6 +208,7 @@ export class Note extends GObject.Object {
     this.width = note.width;
     this.height = note.height;
     this.open = note.open ?? false;
+    this.deleted_at = note.deleted_at ?? null;
 
     this.bind_property_full(
       "content",
@@ -236,6 +239,7 @@ export class Note extends GObject.Object {
       width: 300,
       height: 300,
       open: false,
+      deleted_at: null,
     });
   }
 
@@ -255,6 +259,7 @@ export class Note extends GObject.Object {
       width: this.width,
       height: this.height,
       open: this.open,
+      deleted_at: this.deleted_at,
     });
   }
 
@@ -270,6 +275,7 @@ export class Note extends GObject.Object {
       width: this.width,
       height: this.height,
       open: this.open,
+      deleted_at: this.deleted_at ?? null,
     };
   }
 
@@ -306,11 +312,11 @@ export const confirm_delete = (window: Gtk.Window, cb: () => void) => {
   if (SETTINGS.CONFIRM_DELETE) {
     const dialog = Adw.MessageDialog.new(
       window,
-      _("Delete Note?"),
-      _("This action cannot be undone. If you want to hide the note, you can close it instead."),
+      _("Move to Wastebasket?"),
+      _("The note will be moved to the wastebasket. You can view it there later."),
     );
     dialog.add_response("cancel", _("Cancel"));
-    dialog.add_response("delete", _("Delete"));
+    dialog.add_response("delete", _("Move to Wastebasket"));
     dialog.set_response_appearance(
       "delete",
       Adw.ResponseAppearance.DESTRUCTIVE,
