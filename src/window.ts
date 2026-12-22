@@ -226,6 +226,10 @@ export class Window extends Adw.ApplicationWindow {
       action.connect("activate", () => this.view.apply_tag(tag));
       this.add_action(action);
     }
+
+    const toggleCheckbox = Gio.SimpleAction.new("toggle-checkbox", null);
+    toggleCheckbox.connect("activate", () => this.view.toggle_checkbox());
+    this.add_action(toggleCheckbox);
   }
 
   set_style(style: Style, is_init = false) {

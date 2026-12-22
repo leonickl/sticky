@@ -381,3 +381,8 @@ code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.9em; }
 .note-card-wrap { display: contents; }
 .inline-editor { grid-column: 1 / -1; margin-top: 4px; }
 .inline-editor .editor { min-height: 260px; }
+
+.checklist { margin-bottom: 12px; padding: 10px 0; }
+.checkline { display: flex; gap: 8px; align-items: flex-start; padding: 4px 0; cursor: pointer; }
+.checkline input[type="checkbox"] { margin-top: 3px; width: 16px; height: 16px; }
+.textline { min-height: 1.2em; padding: 1px 0; white-space: pre-wrap; }

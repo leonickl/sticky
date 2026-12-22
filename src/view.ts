@@ -316,6 +316,15 @@ export class ReadonlyStickyNote extends AbstractStickyNote {
     this.editable = false;
     this.cursor_visible = false;
     this.show_content();
+
+    const click = new Gtk.GestureClick();
+    click.connect("released", (gesture, _n, x, y) => {
+      const toggled = this._toggle_checkbox_at(x, y);
+      if (toggled) {
+        try { (gesture as any).set_state(Gtk.EventSequenceState.CLAIMED); } catch (_e) {}
+      }
+    });
+    this.add_controller(click);
   }
 
   set note(note: Note | undefined) {
@@ -357,6 +366,37 @@ export class ReadonlyStickyNote extends AbstractStickyNote {
       this.buffer.text = this.clip_content(this.note!.content);
       this.clear_tags();
       this.init_tags(this.note!.tags);
+    }
+  }
+
+  _toggle_checkbox_at(x: number, y: number): boolean {
+    if (!this.note) return false;
+    try {
+      const [, bx, by] = (this as any).window_to_buffer_coords(Gtk.TextWindowType.WIDGET, x, y);
+      const res: any = (this as any).get_iter_at_location(bx, by);
+      // GTK4 returns [inside, iter] in GJS
+      const iter = Array.isArray(res) ? res[1] : (res?.iter ?? null);
+      if (!iter) return false;
+      const line = iter.get_line();
+
+      const lines = this.note.content.split("\n");
+      if (line < 0 || line >= lines.length) return false;
+      const text = lines[line];
+      const m = text.match(/^(\s*[-+*]\s)\[([ xX])\](\s?)(.*)$/);
+      if (!m) return false;
+
+      // Only toggle when click is near the checkbox marker (first ~6 chars)
+      const col = iter.get_line_offset?.() ?? 0;
+      if (col > (m[1].length + 4)) return false;
+
+      const checked = m[2].toLowerCase() === "x";
+      lines[line] = `${m[1]}[${checked ? " " : "x"}]${m[3]}${m[4]}`;
+      this.note.content = lines.join("\n");
+      this.note.modified_date = new Date();
+      return true;
+    } catch (e) {
+      console.warn("Checkbox toggle failed", e);
+      return false;
     }
   }
 
@@ -472,6 +512,44 @@ export class WriteableStickyNote extends AbstractStickyNote {
     // this.change("tags", []);
   }
 
+  toggle_checkbox() {
+    const cursor = this.buffer.get_iter_at_mark(this.buffer.get_insert());
+    const line = cursor.get_line();
+    // get line start/end
+    const start = this.buffer.get_iter_at_offset(cursor.get_offset());
+    start.set_line_offset(0);
+    // ensure correct line (set_line_offset keeps line)
+    start.set_line(line);
+    start.set_line_offset(0);
+    const end = start.copy();
+    if (!end.ends_line()) end.forward_to_line_end();
+    const text = this.buffer.get_text(start, end, false);
+
+    let replacement: string;
+    const checkedMatch = text.match(/^(\s*[-+*]\s)\[([ xX])\](\s?)(.*)$/);
+    if (checkedMatch) {
+      const checked = checkedMatch[2].toLowerCase() === "x";
+      replacement = `${checkedMatch[1]}[${checked ? " " : "x"}]${checkedMatch[3]}${checkedMatch[4]}`;
+    } else {
+      const bulletMatch = text.match(/^(\s*[-+*]\s)(.*)$/);
+      if (bulletMatch) {
+        replacement = `${bulletMatch[1]}[ ] ${bulletMatch[2]}`;
+      } else {
+        const indentMatch = text.match(/^(\s*)(.*)$/);
+        replacement = `${indentMatch?.[1] ?? ""}- [ ] ${indentMatch?.[2] ?? text}`;
+      }
+    }
+
+    this.buffer.begin_user_action();
+    this.buffer.delete(start, end);
+    // re-fetch iter after delete
+    const insertAt = this.buffer.get_iter_at_offset(0);
+    insertAt.set_line(line);
+    insertAt.set_line_offset(0);
+    this.buffer.insert(insertAt, replacement, -1);
+    this.buffer.end_user_action();
+  }
+
   apply_tag(tag: Gtk.TextTag) {
     super.apply_tag(tag);
     const tags = this.get_tags();
@@ -493,6 +571,25 @@ export class WriteableStickyNote extends AbstractStickyNote {
       const end_iter = start_iter.copy();
       end_iter.forward_chars(2);
       const chars = buffer.get_text(start_iter, end_iter, false);
+
+      // Checkbox continuation: "- [ ] " / "- [x] "
+      const line_end_for_check = start_iter.copy();
+      line_end_for_check.forward_to_line_end();
+      const line_text = buffer.get_text(start_iter, line_end_for_check, false);
+      const checkbox_match = line_text.match(/^(\s*)([-+*]) \[([ xX])\](\s|$)/);
+      if (checkbox_match) {
+        const line_end = loc.copy();
+        line_end.backward_char();
+        const prefixLen = checkbox_match[1].length + 2 + 4; // indent + "- " + "[ ] "
+        if (line_end.get_line_offset() <= prefixLen && line_text.trim().match(/^[-+*] \[([ xX])\]$/)) {
+          // empty checkbox line -> remove it
+          start_iter.set_line_offset(0);
+          buffer.delete(start_iter, loc);
+        } else {
+          buffer.insert(loc, `${checkbox_match[1]}${checkbox_match[2]} [ ] `, -1);
+        }
+        return;
+      }
 
       const simple_regex_pattern = /^[-+*] $/;
       if (simple_regex_pattern.test(chars)) {

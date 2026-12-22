@@ -581,6 +581,40 @@ function wireAuth() {
   });
 }
 
+function escapeAttr(s: string): string {
+  return escapeHtml(s).replaceAll("'", "&#39;");
+}
+
+function renderContentHtml(content: string): string {
+  const lines = content.split("\n");
+  return lines.map((line, idx) => {
+    const m = line.match(/^(\s*)([-+*])\s\[([ xX])\](\s?)(.*)$/);
+    if (m) {
+      const checked = m[3].toLowerCase() === "x";
+      const label = escapeHtml(m[5] ?? "");
+      return `<label class="checkline"><input type="checkbox" data-checkline="${idx}" ${checked ? "checked" : ""} ${state.page === "trash" ? "disabled" : ""} /> <span>${label || '<span class="muted">…</span>'}</span></label>`;
+    }
+    return `<div class="textline">${escapeHtml(line) || "&nbsp;"}</div>`;
+  }).join("");
+}
+
+async function toggleCheckboxInNote(id: string, lineIndex: number) {
+  if (state.page === "trash") return;
+  const note = state.notes.find((n) => n.id === id);
+  if (!note) return;
+  const lines = note.content.split("\n");
+  const line = lines[lineIndex] ?? "";
+  const m = line.match(/^(\s*[-+*]\s)\[([ xX])\](\s?)(.*)$/);
+  if (!m) return;
+  const checked = m[2].toLowerCase() === "x";
+  lines[lineIndex] = `${m[1]}[${checked ? " " : "x"}]${m[3]}${m[4]}`;
+  const updated = { ...note, content: lines.join("\n"), modified_at: new Date().toISOString() };
+  state.notes = state.notes.map((n) => n.id === id ? updated : n);
+  await markDirtyAndSave(updated);
+  render();
+  void syncWithServer();
+}
+
 function appView(): string {
   const notes = sortedNotes();
   const sel = selectedNote();
@@ -611,6 +645,7 @@ function appView(): string {
           }).join("")}
           <span class="style-name muted small">${STYLE_NAMES[sel.style]}</span>
         </div>`}
+        ${/^(\s*[-+*]\s\[[ xX]\])/m.test(sel.content) ? `<div class="checklist" aria-label="Checklist">${renderContentHtml(sel.content)}</div>` : ""}
         <textarea class="editor-input" id="editor" placeholder="Write your note…" spellcheck="false" ${isTrash ? "readonly" : ""}>${escapeHtml(sel.content)}</textarea>
         <div class="editor-meta muted small">
           <span>${isTrash ? `Deleted ${escapeHtml(formatDate(sel.deleted_at || sel.modified_at))}` : `Last modified ${escapeHtml(formatDate(sel.modified_at))}`}</span>
@@ -739,6 +774,15 @@ function wireApp() {
   const restore = document.getElementById("restore-note");
   restore?.addEventListener("click", () => {
     if (state.selectedId) void restoreNote(state.selectedId);
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-checkline]").forEach((el) => {
+    el.addEventListener("change", () => {
+      if (!state.selectedId) return;
+      const idx = Number(el.getAttribute("data-checkline"));
+      if (Number.isNaN(idx)) return;
+      void toggleCheckboxInNote(state.selectedId, idx);
+    });
   });
 
   document.querySelectorAll<HTMLElement>("[data-style]").forEach((el) => {

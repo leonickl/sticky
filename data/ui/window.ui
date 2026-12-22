@@ -122,6 +122,14 @@
                 <property name="tooltip-text" translatable="yes">Strikethrough</property>
               </object>
             </child>
+            <child>
+              <object class="GtkButton" id="checkbox_button">
+                <property name="icon-name">checkbox-checked-symbolic</property>
+                <property name="action-name">win.toggle-checkbox</property>
+                <property name="focus-on-click">false</property>
+                <property name="tooltip-text" translatable="yes">Toggle Checkbox</property>
+              </object>
+            </child>
           </object>
         </child>
       </object>
