@@ -16,6 +16,7 @@ cp .env.example .env
 
 - `VITE_SUPABASE_URL`
 - `VITE_SUPABASE_PUBLISHABLE_KEY`
+- `VITE_REGISTRATION_ENABLED` (`true`/`false`, defaults to `true`) — controls whether the sign-up form is shown. For production, also disable signups in Supabase Auth settings (this env var only hides the UI).
 
 4. Install and run:
 

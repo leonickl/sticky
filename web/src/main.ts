@@ -1,5 +1,7 @@
 import "./styles.css";
 import { supabase, supabaseConfigured } from "./supabase";
+
+const registrationEnabled = ((import.meta.env.VITE_REGISTRATION_ENABLED as string | undefined) ?? "true").toLowerCase() !== "false";
 import {
   STYLES,
   STYLE_NAMES,
@@ -389,6 +391,10 @@ async function signIn(email: string, password: string) {
 }
 
 async function signUp(email: string, password: string) {
+  if (!registrationEnabled) {
+    setState({ authError: "Registration is disabled.", authMode: "signin" });
+    return;
+  }
   setState({ busy: true, authError: null, authMessage: null });
   const { data, error } = await supabase.auth.signUp({ email, password });
   if (error) {
@@ -531,7 +537,8 @@ function shell(inner: string): string {
 }
 
 function authView(): string {
-  const isSignin = state.authMode === "signin";
+  const canRegister = registrationEnabled;
+  const isSignin = state.authMode === "signin" || !canRegister;
   return `
     <div class="auth-wrap">
       <div class="panel auth-card">
@@ -553,10 +560,10 @@ function authView(): string {
             ${state.busy ? "Please wait…" : isSignin ? "Sign in" : "Sign up"}
           </button>
         </form>
-        <p class="auth-switch muted small">
+        ${canRegister ? `<p class="auth-switch muted small">
           ${isSignin ? "No account?" : "Already have an account?"}
           <button class="link-btn" id="toggle-auth" type="button">${isSignin ? "Sign up" : "Sign in"}</button>
-        </p>
+        </p>` : `<p class="auth-switch muted small">Registration is disabled.</p>`}
       </div>
     </div>
   `;
@@ -564,6 +571,7 @@ function authView(): string {
 
 function wireAuth() {
   document.getElementById("toggle-auth")?.addEventListener("click", () => {
+    if (!registrationEnabled) return;
     setState({
       authMode: state.authMode === "signin" ? "signup" : "signin",
       authError: null,
@@ -576,8 +584,9 @@ function wireAuth() {
     const fd = new FormData(form);
     const email = String(fd.get("email") || "").trim();
     const password = String(fd.get("password") || "");
-    if (state.authMode === "signin") await signIn(email, password);
-    else await signUp(email, password);
+    const wantsSignup = state.authMode === "signup" && registrationEnabled;
+    if (wantsSignup) await signUp(email, password);
+    else await signIn(email, password);
   });
 }
 
@@ -671,7 +680,7 @@ function appView(): string {
             const active = n.id === state.selectedId ? "active" : "";
             const preview = escapeHtml(n.content.trim().slice(0, 140) || "Empty note");
             const card = `
-              <button class="note-card style-${styleClass(n.style)} ${active}" data-select="${n.id}" type="button">
+              <button class="note-card style-${styleClass(n.style)} ${active}" data-select="${escapeAttr(n.id)}" type="button">
                 <div class="note-card-top">
                   <span class="note-card-title">${escapeHtml(noteTitle(n.content))}</span>
                   <span class="note-card-date">${escapeHtml(formatDate(isTrash ? (n.deleted_at || n.modified_at) : n.modified_at))}</span>
